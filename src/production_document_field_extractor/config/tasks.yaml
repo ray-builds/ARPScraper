@@ -1,0 +1,20 @@
+---
+extract_essential_document_fields:
+  description: "Process the document at {document_path} to extract comprehensive ID
+    information. Follow these steps:\n\n1. **First**, use the Document Compressor
+    tool to compress the PDF/document and get optimized base64 data\n2. **Then**,
+    analyze the compressed document to extract ALL 7 essential fields:\n   - **full_name**
+    - Complete name as shown\n   - **date_of_birth** - Birth date in YYYY-MM-DD format
+    \ \n   - **document_number** - ID/passport/license number\n   - **expiry_date**
+    - Document expiration date\n   - **place_of_birth** - City/country where person
+    was born\n   - **place_of_issuance** - Where document was issued\n   - **address**
+    - Current residential address\n\n**Critical Instructions:**\n- ALWAYS compress
+    the document first to prevent token limit issues\n- Extract ALL 7 fields, return
+    null only if truly not visible/readable\n- Focus on accuracy and completeness\n-
+    Return clean, structured JSON data"
+  expected_output: "Complete JSON object with all 7 ID document fields:\n\n{\n  \"document_type\":
+    \"drivers_license\",\n  \"full_name\": \"Jane Smith\",\n  \"date_of_birth\": \"1985-03-22\",\n
+    \ \"document_number\": \"DL123456789\",\n  \"expiry_date\": \"2027-03-22\", \n
+    \ \"place_of_birth\": \"Los Angeles, CA, USA\",\n  \"place_of_issuance\": \"California
+    DMV\",\n  \"address\": \"456 Oak Avenue, Los Angeles, CA 90210\"\n}"
+  agent: document_extraction_specialist

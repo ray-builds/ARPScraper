@@ -1,0 +1,29 @@
+[project]
+name = "production_document_field_extractor"
+version = "0.1.0"
+description = "production_document_field_extractor using crewAI"
+authors = [{ name = "Your Name", email = "you@example.com" }]
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "crewai[anthropic,file-processing,litellm,tools]==1.13.0",
+    "pymupdf>=1.26.7",
+    "streamlit>=1.56.0",
+]
+
+[project.scripts]
+production_document_field_extractor = "production_document_field_extractor.main:run"
+run_crew = "production_document_field_extractor.main:run"
+train = "production_document_field_extractor.main:train"
+replay = "production_document_field_extractor.main:replay"
+test = "production_document_field_extractor.main:test"
+run_with_trigger = "production_document_field_extractor.main:run_with_trigger"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.crewai]
+type = "crew"
+
+[tool.uv]
+override-dependencies = ["litellm<=1.82.6"]
