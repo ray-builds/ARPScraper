@@ -8,6 +8,19 @@ import os
 from PIL import Image, ImageOps
 import json
 
+MAX_IMAGE_WIDTH = 768
+JPEG_QUALITY = 60
+
+
+def _remote_urls_enabled() -> bool:
+    """Allow remote URL processing only when explicitly enabled."""
+    return os.getenv("ALLOW_REMOTE_DOCUMENT_URLS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
 class ImageOptimizerInput(BaseModel):
     """Input schema for Image Optimizer Tool."""
     image_url: str = Field(
@@ -24,8 +37,8 @@ class ImageOptimizerTool(BaseTool):
 
     name: str = "Image Optimizer"
     description: str = (
-        "Downloads images from URLs, optimizes them by resizing to max 1200px width "
-        "and compressing to JPEG format with 85% quality. Returns base64 encoded "
+        "Downloads images from URLs, optimizes them by resizing to max 768px width "
+        "and compressing to JPEG format with 60% quality. Returns base64 encoded "
         "optimized image data with compression statistics. Supports PNG, JPG, JPEG, TIFF formats."
     )
     args_schema: Type[BaseModel] = ImageOptimizerInput
@@ -33,6 +46,15 @@ class ImageOptimizerTool(BaseTool):
     def _run(self, image_url: str) -> str:
         try:
             is_url = image_url.startswith(('http://', 'https://'))
+
+            if is_url and not _remote_urls_enabled():
+                return json.dumps({
+                    "error": (
+                        "Remote image URLs are disabled for this deployment. "
+                        "Upload the file directly instead."
+                    ),
+                    "success": False
+                })
 
             # ── Acquire raw bytes ─────────────────────────────────────────────
             if is_url:
@@ -82,8 +104,8 @@ class ImageOptimizerTool(BaseTool):
             # Get original dimensions
             original_width, original_height = image.size
 
-            # Resize if width > 1200px while maintaining aspect ratio
-            max_width = 1200
+            # Resize aggressively to keep the downstream LLM payload compact.
+            max_width = MAX_IMAGE_WIDTH
             if original_width > max_width:
                 # Calculate new height maintaining aspect ratio
                 aspect_ratio = original_height / original_width
@@ -96,9 +118,9 @@ class ImageOptimizerTool(BaseTool):
             # Auto-orient image (fix rotation based on EXIF data)
             image = ImageOps.exif_transpose(image)
 
-            # Compress to JPEG with 85% quality
+            # Compress to a smaller JPEG to reduce token-heavy base64 payloads.
             output_buffer = io.BytesIO()
-            image.save(output_buffer, format='JPEG', quality=85, optimize=True)
+            image.save(output_buffer, format='JPEG', quality=JPEG_QUALITY, optimize=True)
             
             # Get compressed image data
             compressed_data = output_buffer.getvalue()
@@ -127,7 +149,7 @@ class ImageOptimizerTool(BaseTool):
                     "original_dimensions": f"{original_width}x{original_height}",
                     "final_dimensions": f"{image.width}x{image.height}",
                     "format": "JPEG",
-                    "quality": "85%"
+                    "quality": f"{JPEG_QUALITY}%"
                 }
             })
 

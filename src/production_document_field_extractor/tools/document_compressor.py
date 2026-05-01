@@ -20,6 +20,20 @@ try:
 except ImportError:
     FITZ_AVAILABLE = False
 
+MAX_IMAGE_WIDTH = 768
+JPEG_QUALITY = 60
+PDF_RENDER_DPI = 110
+
+
+def _remote_urls_enabled() -> bool:
+    """Allow remote URL processing only when explicitly enabled."""
+    return os.getenv("ALLOW_REMOTE_DOCUMENT_URLS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
 class DocumentCompressorInput(BaseModel):
     """Input schema for Document Compressor Tool."""
     document_url: str = Field(
@@ -57,6 +71,15 @@ class DocumentCompressorTool(BaseTool):
         try:
             is_url = document_url.startswith(('http://', 'https://'))
 
+            if is_url and not _remote_urls_enabled():
+                return json.dumps({
+                    "error": (
+                        "Remote document URLs are disabled for this deployment. "
+                        "Upload the file directly instead."
+                    ),
+                    "success": False
+                })
+
             # ── Acquire raw bytes ─────────────────────────────────────────────
             if is_url:
                 response = requests.get(document_url, timeout=30)
@@ -81,7 +104,7 @@ class DocumentCompressorTool(BaseTool):
 
             result = {
                 "original_size_bytes": original_size,
-                "original_url": document_url,
+                "source_kind": "remote_url" if is_url else "local_path",
                 "success": False
             }
 
@@ -146,9 +169,9 @@ class DocumentCompressorTool(BaseTool):
         try:
             doc = fitz.open(pdf_path)
             page = doc[0]
-            # 150 DPI gives a clean, legible image without being huge
-            pix = page.get_pixmap(dpi=150)
-            img_bytes = pix.tobytes("png")
+            # Keep PDF previews legible while shrinking token-heavy image payloads.
+            pix = page.get_pixmap(dpi=PDF_RENDER_DPI)
+            img_bytes = pix.tobytes("jpeg", jpg_quality=JPEG_QUALITY)
             doc.close()
             return img_bytes
         except Exception:
@@ -207,7 +230,7 @@ class DocumentCompressorTool(BaseTool):
 
     def _compress_image(self, image_content: bytes) -> dict:
         """
-        Compress image to JPEG with 75% quality and max 1200px width.
+        Compress image to JPEG with lower-token settings for hosted LLM calls.
         
         Args:
             image_content: Image content as bytes
@@ -232,15 +255,15 @@ class DocumentCompressorTool(BaseTool):
             elif image.mode != 'RGB':
                 image = image.convert('RGB')
             
-            # Resize if width > 1200px
-            if original_width > 1200:
-                ratio = 1200 / original_width
+            # Resize aggressively so the base64 image stays within practical TPM budgets.
+            if original_width > MAX_IMAGE_WIDTH:
+                ratio = MAX_IMAGE_WIDTH / original_width
                 new_height = int(original_height * ratio)
-                image = image.resize((1200, new_height), Image.Resampling.LANCZOS)
+                image = image.resize((MAX_IMAGE_WIDTH, new_height), Image.Resampling.LANCZOS)
             
-            # Compress to JPEG with 75% quality
+            # Compress to a smaller JPEG to reduce prompt payload size.
             output_buffer = BytesIO()
-            image.save(output_buffer, format='JPEG', quality=75, optimize=True)
+            image.save(output_buffer, format='JPEG', quality=JPEG_QUALITY, optimize=True)
             compressed_content = output_buffer.getvalue()
             
             # Encode to base64
@@ -253,7 +276,7 @@ class DocumentCompressorTool(BaseTool):
                 "original_dimensions": f"{original_width}x{original_height}",
                 "final_dimensions": f"{image.size[0]}x{image.size[1]}",
                 "format": "JPEG",
-                "quality": 75
+                "quality": JPEG_QUALITY
             }
             
         except Exception as e:
