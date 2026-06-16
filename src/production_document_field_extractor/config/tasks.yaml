@@ -4,6 +4,6 @@ extract_essential_document_fields:
     tool first.\n2. Extract these fields if visible: document_type, full_name, date_of_birth,
     document_number, expiry_date, place_of_birth, place_of_issuance, address.\n3.
     Use YYYY-MM-DD for dates.\n4. Return null for fields that are not visible.\n5.
-    Return JSON only."
-  expected_output: "{\"document_type\":\"drivers_license\",\"full_name\":\"Jane Smith\",\"date_of_birth\":\"1985-03-22\",\"document_number\":\"DL123456789\",\"expiry_date\":\"2027-03-22\",\"place_of_birth\":\"Los Angeles, CA, USA\",\"place_of_issuance\":\"California DMV\",\"address\":\"456 Oak Avenue, Los Angeles, CA 90210\"}"
+    Do not guess, invent, or copy sample values.\n6. Return JSON only."
+  expected_output: "{\"document_type\":null,\"full_name\":null,\"date_of_birth\":null,\"document_number\":null,\"expiry_date\":null,\"place_of_birth\":null,\"place_of_issuance\":null,\"address\":null}"
   agent: document_extraction_specialist

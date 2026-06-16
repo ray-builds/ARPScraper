@@ -38,6 +38,14 @@ def resolve_llm_settings(
     return provider, env_model or DEFAULT_MODELS[provider]
 
 
+def build_llm(model: str, api_key: str | None = None) -> LLM:
+    """Build the CrewAI LLM, optionally scoped to a user-provided key."""
+    llm_kwargs = {"model": model, "max_tokens": DEFAULT_MAX_TOKENS}
+    if api_key:
+        llm_kwargs["api_key"] = api_key
+    return LLM(**llm_kwargs)
+
+
 @CrewBase
 class ProductionDocumentFieldExtractorCrew:
     """Production document field extraction crew."""
@@ -51,6 +59,7 @@ class ProductionDocumentFieldExtractorCrew:
             getattr(self, "provider_override", None),
             getattr(self, "model_override", None),
         )
+        api_key = getattr(self, "api_key_override", None)
         return Agent(
             config=self.agents_config["document_extraction_specialist"],  # type: ignore[index]
             tools=[ImageOptimizerTool(), DocumentCompressorTool()],
@@ -58,7 +67,7 @@ class ProductionDocumentFieldExtractorCrew:
             inject_date=True,
             allow_delegation=False,
             max_iter=8,
-            llm=LLM(model=model, max_tokens=DEFAULT_MAX_TOKENS),
+            llm=build_llm(model, api_key),
         )
 
     @task
@@ -75,7 +84,8 @@ class ProductionDocumentFieldExtractorCrew:
             getattr(self, "provider_override", None),
             getattr(self, "model_override", None),
         )
-        llm = LLM(model=model, max_tokens=DEFAULT_MAX_TOKENS)
+        api_key = getattr(self, "api_key_override", None)
+        llm = build_llm(model, api_key)
 
         # CrewAI agent instances can be cached by the project decorators, so we
         # reapply the active provider/model here to ensure the runtime selection

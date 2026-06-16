@@ -2580,6 +2580,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "crewai", extra = ["anthropic", "file-processing", "litellm", "tools"] },
+    { name = "cryptography" },
     { name = "pymupdf" },
     { name = "streamlit" },
 ]
@@ -2587,6 +2588,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "crewai", extras = ["anthropic", "file-processing", "litellm", "tools"], specifier = "==1.13.0" },
+    { name = "cryptography", specifier = ">=46.0.7" },
     { name = "pymupdf", specifier = ">=1.26.7" },
     { name = "streamlit", specifier = ">=1.56.0" },
 ]

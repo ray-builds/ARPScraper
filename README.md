@@ -5,6 +5,7 @@ ARPScraper is a modern Streamlit + CrewAI application for extracting structured 
 This repository is now set up for the next step beyond a demo:
 - `ARPScraper` branding in the web app
 - optional Streamlit OIDC login gate
+- account-scoped Anthropic/OpenAI API key storage from the UI
 - quieter CrewAI runtime for sensitive documents
 - safer hosted defaults for file handling
 - Docker and Cloud Run deployment scaffolding
@@ -13,6 +14,7 @@ This repository is now set up for the next step beyond a demo:
 
 - Login can be enforced with `APP_REQUIRE_LOGIN=true`.
 - Authenticated users can be restricted with `ALLOWED_EMAILS`.
+- Users can save their own Anthropic or OpenAI API keys in the app UI; saved keys are encrypted locally and scoped to the signed-in account.
 - Uploaded files are written to a temp file only for processing and deleted after each extraction attempt.
 - Remote URL processing is disabled by default through `ALLOW_REMOTE_DOCUMENT_URLS=false`.
 - CrewAI verbose logging is disabled in production-facing code.
@@ -39,7 +41,7 @@ uv sync
 copy .streamlit\secrets.toml.example .streamlit\secrets.toml
 ```
 
-3. Set at least one provider key in `.env` or `.streamlit/secrets.toml`.
+3. Set at least one provider key in `.env` or `.streamlit/secrets.toml`, or save a provider key from the app's Account API keys panel after launch.
 
 4. Run the app:
 
@@ -65,6 +67,8 @@ ANTHROPIC_API_KEY = "replace-me"
 OPENAI_API_KEY = "replace-me-if-using-openai"
 ANTHROPIC_MODEL = "anthropic/claude-sonnet-4-20250514"
 OPENAI_MODEL = "openai/gpt-4o"
+ACCOUNT_KEY_ENCRYPTION_SECRET = "replace-with-a-long-random-secret"
+ENABLE_ACCOUNT_KEY_STORAGE = true
 APP_REQUIRE_LOGIN = true
 ALLOWED_EMAILS = "you@example.com,teammate@example.com"
 MAX_UPLOAD_MB = 15
@@ -81,6 +85,7 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 Notes:
 - `APP_REQUIRE_LOGIN=true` forces authentication before upload/extraction.
 - `ALLOWED_EMAILS` is optional but strongly recommended for a private beta.
+- `ACCOUNT_KEY_ENCRYPTION_SECRET` protects user-saved provider keys. Use a stable secret in production so saved keys remain decryptable across restarts.
 - `redirect_uri` must exactly match the URI configured in your identity provider.
 - For Cloud Run, switch the redirect URI to your real HTTPS domain.
 
@@ -158,6 +163,9 @@ Open `http://localhost:8080`.
 | `OPENAI_API_KEY` | One provider key required | OpenAI access |
 | `ANTHROPIC_MODEL` | Optional | Override Anthropic model |
 | `OPENAI_MODEL` | Optional | Override OpenAI model |
+| `ENABLE_ACCOUNT_KEY_STORAGE` | Optional | Enables encrypted account-scoped API key storage from the UI |
+| `ACCOUNT_KEY_ENCRYPTION_SECRET` | Recommended when storage is enabled | Stable secret used to encrypt saved user provider keys |
+| `ACCOUNT_KEY_DB_PATH` | Optional | SQLite path for encrypted account API keys, default `.streamlit/account_api_keys.db` |
 | `APP_REQUIRE_LOGIN` | Recommended | Forces authentication before use |
 | `ALLOWED_EMAILS` | Recommended | Optional allow-list for private deployments |
 | `MAX_UPLOAD_MB` | Recommended | Upload size guardrail |
@@ -166,6 +174,8 @@ Open `http://localhost:8080`.
 ## Security Notes
 
 - Do not commit `.env` or `.streamlit/secrets.toml`.
+- Do not commit `.streamlit/account_api_keys.db`; it contains encrypted user provider keys.
+- Set `APP_REQUIRE_LOGIN=true` before enabling account key storage for multiple users.
 - Keep `ALLOW_REMOTE_DOCUMENT_URLS=false` unless you explicitly need remote fetches.
 - Use a private beta allow-list before making the app broadly available.
 - Do not re-enable verbose CrewAI logging for production traffic that contains PII.

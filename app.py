@@ -8,15 +8,20 @@ Run with:
 
 import atexit
 import ast
+import base64
+import hashlib
 import html
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import streamlit as st
+from cryptography.fernet import Fernet, InvalidToken
 
 # Make the CrewAI package importable from the project root.
 _SRC = str(Path(__file__).parent / "src")
@@ -45,6 +50,38 @@ FIELD_LABELS = {
     "place_of_issuance": "Place of Issuance",
     "address": "Address",
 }
+KNOWN_SAMPLE_PAYLOADS = (
+    {
+        "document_type": "drivers_license",
+        "full_name": "jane smith",
+        "date_of_birth": "1985-03-22",
+        "document_number": "dl123456789",
+        "expiry_date": "2027-03-22",
+        "place_of_birth": "los angeles, ca, usa",
+        "place_of_issuance": "california dmv",
+        "address": "456 oak avenue, los angeles, ca 90210",
+    },
+    {
+        "document_type": "passport",
+        "full_name": "john doe",
+        "date_of_birth": "1990-05-15",
+        "document_number": "p12345678",
+        "expiry_date": "2030-12-31",
+        "place_of_birth": "new york, ny, usa",
+        "place_of_issuance": "us department of state",
+        "address": "123 elm street, new york, ny 10001",
+    },
+)
+HIGH_RISK_SAMPLE_TOKENS = {
+    "jane smith",
+    "john doe",
+    "dl123456789",
+    "p12345678",
+    "california dmv",
+    "us department of state",
+    "456 oak avenue",
+    "123 elm street",
+}
 AUTH_SECRET_KEYS = (
     "redirect_uri",
     "cookie_secret",
@@ -52,6 +89,16 @@ AUTH_SECRET_KEYS = (
     "client_secret",
     "server_metadata_url",
 )
+CREDENTIAL_DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS account_api_keys (
+    account_hash TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    encrypted_key TEXT NOT NULL,
+    key_hint TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (account_hash, provider)
+)
+"""
 
 
 st.set_page_config(
@@ -423,6 +470,148 @@ def _text_setting(name: str, default: str = "") -> str:
     return str(os.getenv(name) or _secret(name, default) or default).strip()
 
 
+def _credential_db_path() -> Path:
+    """Return the local encrypted account-key database path."""
+    raw_path = _text_setting("ACCOUNT_KEY_DB_PATH", ".streamlit/account_api_keys.db")
+    db_path = Path(raw_path)
+    if not db_path.is_absolute():
+        db_path = Path(__file__).parent / db_path
+    return db_path
+
+
+def _credential_secret_material() -> str:
+    """Return stable secret material used to encrypt stored account keys."""
+    configured_secret = _text_setting("ACCOUNT_KEY_ENCRYPTION_SECRET")
+    if configured_secret:
+        return configured_secret
+    auth_cookie_secret = str(_auth_secret("cookie_secret", "") or "").strip()
+    if auth_cookie_secret:
+        return auth_cookie_secret
+    return f"{Path(__file__).resolve()}:{os.getenv('USERNAME') or os.getenv('USER') or 'local'}"
+
+
+def _credential_cipher() -> Fernet:
+    """Build a Fernet cipher from the configured app secret."""
+    digest = hashlib.sha256(_credential_secret_material().encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _account_hash(account_id: str) -> str:
+    """Hash account ids so the credential database does not need plaintext emails."""
+    return hashlib.sha256(account_id.strip().lower().encode("utf-8")).hexdigest()
+
+
+def _mask_api_key(api_key: str) -> str:
+    """Return a short display hint for a saved provider key."""
+    clean_key = api_key.strip()
+    if len(clean_key) <= 8:
+        return "*" * len(clean_key)
+    return f"{clean_key[:4]}...{clean_key[-4:]}"
+
+
+def _account_identity() -> tuple[str, str, bool]:
+    """Resolve the current account id, display label, and login state."""
+    user = getattr(st, "user", None)
+    if user is not None and getattr(user, "is_logged_in", False):
+        email = str(getattr(user, "email", "") or "").strip().lower()
+        subject = str(getattr(user, "sub", "") or "").strip()
+        account_id = email or subject
+        if account_id:
+            return account_id, email or "authenticated account", True
+    return "local-profile", "local profile", False
+
+
+def _account_key_store_enabled() -> bool:
+    """Account key storage can be disabled for locked-down deployments."""
+    return _flag("ENABLE_ACCOUNT_KEY_STORAGE", True)
+
+
+def _ensure_credential_store() -> None:
+    """Create the encrypted account-key store if needed."""
+    db_path = _credential_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(CREDENTIAL_DB_SCHEMA)
+
+
+def _load_account_api_key(account_id: str, provider: str) -> tuple[str, str]:
+    """Load a saved account API key and display hint for a provider."""
+    if not _account_key_store_enabled():
+        return "", ""
+
+    try:
+        _ensure_credential_store()
+        with sqlite3.connect(_credential_db_path()) as conn:
+            row = conn.execute(
+                """
+                SELECT encrypted_key, key_hint
+                FROM account_api_keys
+                WHERE account_hash = ? AND provider = ?
+                """,
+                (_account_hash(account_id), normalize_provider(provider)),
+            ).fetchone()
+    except sqlite3.Error:
+        return "", ""
+
+    if not row:
+        return "", ""
+
+    encrypted_key, key_hint = row
+    try:
+        api_key = _credential_cipher().decrypt(str(encrypted_key).encode("utf-8")).decode("utf-8")
+    except (InvalidToken, ValueError):
+        return "", ""
+    return api_key, str(key_hint or "")
+
+
+def _save_account_api_key(account_id: str, provider: str, api_key: str) -> None:
+    """Encrypt and save a provider API key for the current account."""
+    clean_key = api_key.strip()
+    if not clean_key:
+        return
+
+    _ensure_credential_store()
+    encrypted_key = _credential_cipher().encrypt(clean_key.encode("utf-8")).decode("utf-8")
+    with sqlite3.connect(_credential_db_path()) as conn:
+        conn.execute(
+            """
+            INSERT INTO account_api_keys (account_hash, provider, encrypted_key, key_hint, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(account_hash, provider)
+            DO UPDATE SET
+                encrypted_key = excluded.encrypted_key,
+                key_hint = excluded.key_hint,
+                updated_at = excluded.updated_at
+            """,
+            (
+                _account_hash(account_id),
+                normalize_provider(provider),
+                encrypted_key,
+                _mask_api_key(clean_key),
+                time.time(),
+            ),
+        )
+
+
+def _delete_account_api_key(account_id: str, provider: str) -> None:
+    """Delete a saved provider API key for the current account."""
+    if not _account_key_store_enabled():
+        return
+
+    try:
+        _ensure_credential_store()
+        with sqlite3.connect(_credential_db_path()) as conn:
+            conn.execute(
+                """
+                DELETE FROM account_api_keys
+                WHERE account_hash = ? AND provider = ?
+                """,
+                (_account_hash(account_id), normalize_provider(provider)),
+            )
+    except sqlite3.Error:
+        return
+
+
 def _provider_setting() -> str:
     """Return the configured default provider with a safe fallback."""
     return normalize_provider(_text_setting("LLM_PROVIDER", "anthropic"))
@@ -433,9 +622,26 @@ def _provider_key_name(provider: str) -> str:
     return "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY"
 
 
-def _provider_api_key(provider: str) -> str:
+def _deployment_provider_api_key(provider: str) -> str:
     """Read the selected provider API key from env or Streamlit secrets."""
     return _text_setting(_provider_key_name(provider))
+
+
+def _provider_api_key(provider: str, account_id: str) -> str:
+    """Prefer the current account's saved key, falling back to deployment secrets."""
+    account_api_key, _ = _load_account_api_key(account_id, provider)
+    return account_api_key or _deployment_provider_api_key(provider)
+
+
+def _provider_key_source(provider: str, account_id: str) -> tuple[str, str]:
+    """Return the active key source and masked hint for the selected provider."""
+    account_api_key, account_hint = _load_account_api_key(account_id, provider)
+    if account_api_key:
+        return "account", account_hint
+    deployment_key = _deployment_provider_api_key(provider)
+    if deployment_key:
+        return "deployment", _mask_api_key(deployment_key)
+    return "missing", ""
 
 
 def _selected_provider() -> str:
@@ -531,6 +737,61 @@ def _parse_crew_output(raw: str) -> dict | None:
         return None
 
 
+def _normalize_field_value(value) -> str:
+    """Normalize output values for guardrail comparisons."""
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
+def _validate_extraction_output(data: dict, raw: str) -> dict:
+    """Reject canned or weakly grounded payloads before showing success."""
+    normalized = {
+        key: _normalize_field_value(data.get(key))
+        for key in FIELD_LABELS
+    }
+    raw_lower = raw.lower()
+
+    for sample_payload in KNOWN_SAMPLE_PAYLOADS:
+        if all(normalized.get(key, "") == value for key, value in sample_payload.items()):
+            return {
+                "ok": False,
+                "title": "Extraction could not be verified",
+                "message": (
+                    "The extraction result exactly matched a known demo payload, so it was rejected."
+                ),
+                "raw": raw,
+            }
+
+    matched_tokens = {
+        token for token in HIGH_RISK_SAMPLE_TOKENS
+        if token in raw_lower or token in normalized.values()
+    }
+    populated_fields = sum(1 for value in normalized.values() if value)
+
+    if len(matched_tokens) >= 2:
+        return {
+            "ok": False,
+            "title": "Extraction could not be verified",
+            "message": (
+                "The extraction result contained multiple high-risk sample values and was rejected."
+            ),
+            "raw": raw,
+        }
+
+    if populated_fields == len(FIELD_LABELS) and matched_tokens:
+        return {
+            "ok": False,
+            "title": "Extraction could not be verified",
+            "message": (
+                "The extraction result looked fully populated but included suspicious sample-like values."
+            ),
+            "raw": raw,
+        }
+
+    return {"ok": True}
+
+
 def _extract_provider_error_details(raw_message: str) -> tuple[str, str]:
     """Pull a cleaner message and request id out of provider exception text."""
     request_id_match = re.search(r"(req_[A-Za-z0-9]+)", raw_message)
@@ -576,7 +837,7 @@ def _format_extraction_error(exc: Exception, provider: str, openai_available: bo
 
     if "invalid x-api-key" in lowered or "authentication" in lowered or "unauthorized" in lowered:
         payload["message"] = (
-            f"{provider_label} rejected the API credentials. Check the selected provider key in `.env` or hosted secrets."
+            f"{provider_label} rejected the API credentials. Check the saved account key or deployment secret."
         )
         return payload
 
@@ -712,6 +973,58 @@ def _render_auth_gate() -> None:
             st.logout()
 
 
+def _render_account_key_settings(account_id: str, account_label: str, is_logged_in: bool) -> None:
+    """Render account-scoped provider API key controls."""
+    if not _account_key_store_enabled():
+        st.info("Account API key storage is disabled for this deployment.")
+        return
+
+    safe_account_label = html.escape(account_label)
+    scope_copy = (
+        f"Keys are encrypted locally and saved for {safe_account_label}."
+        if is_logged_in
+        else "Login is not enabled, so saved keys are attached to this local app profile."
+    )
+
+    with st.expander("Account API keys", expanded=False):
+        st.caption(scope_copy)
+        provider_tabs = st.tabs([PROVIDER_LABELS["anthropic"], PROVIDER_LABELS["openai"]])
+        for tab, provider in zip(provider_tabs, PROVIDER_LABELS, strict=True):
+            with tab:
+                provider_label = PROVIDER_LABELS[provider]
+                key_source, key_hint = _provider_key_source(provider, account_id)
+                if key_source == "account":
+                    st.success(f"{provider_label} is using saved account key `{key_hint}`.")
+                elif key_source == "deployment":
+                    st.info(f"{provider_label} is using deployment key `{key_hint}` until you save your own.")
+                else:
+                    st.warning(f"{provider_label} has no key yet.")
+
+                input_key = f"{provider}_account_api_key_input"
+                entered_key = st.text_input(
+                    f"{provider_label} API key",
+                    type="password",
+                    key=input_key,
+                    placeholder=f"Paste your {provider_label} API key",
+                )
+                save_col, clear_col = st.columns(2, gap="small")
+                with save_col:
+                    if st.button(f"Save {provider_label} key", key=f"save_{provider}_key", width='stretch'):
+                        if entered_key.strip():
+                            _save_account_api_key(account_id, provider, entered_key)
+                            st.session_state.extraction_result = None
+                            st.success(f"Saved {provider_label} key for this account.")
+                            st.rerun()
+                        else:
+                            st.error("Paste a key before saving.")
+                with clear_col:
+                    if st.button(f"Clear {provider_label} key", key=f"clear_{provider}_key", width='stretch'):
+                        _delete_account_api_key(account_id, provider)
+                        st.session_state.extraction_result = None
+                        st.success(f"Cleared saved {provider_label} key.")
+                        st.rerun()
+
+
 def _render_empty_state() -> None:
     st.markdown(
         """
@@ -786,21 +1099,18 @@ def _render_pdf_preview(uploaded_bytes: bytes, filename: str) -> None:
 _render_hero()
 _render_auth_gate()
 
-anthropic_api_key = _text_setting("ANTHROPIC_API_KEY")
-openai_api_key = _text_setting("OPENAI_API_KEY")
+account_id, account_label, is_logged_in = _account_identity()
+anthropic_api_key = _provider_api_key("anthropic", account_id)
+openai_api_key = _provider_api_key("openai", account_id)
 pdf_api_key = _text_setting("PDF_API_KEY")
-if anthropic_api_key:
-    os.environ.setdefault("ANTHROPIC_API_KEY", anthropic_api_key)
-if openai_api_key:
-    os.environ.setdefault("OPENAI_API_KEY", openai_api_key)
 if pdf_api_key:
     os.environ.setdefault("PDF_API_KEY", pdf_api_key)
 
 if not anthropic_api_key and not openai_api_key:
-    st.error(
-        "No LLM API key is configured. Add `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` to your hosting secrets or local `.env` before launching ARPScraper."
+    st.warning(
+        "No LLM API key is configured yet. Save an Anthropic or OpenAI key in Account API keys below, "
+        "or add a deployment key in hosting secrets."
     )
-    st.stop()
 
 st.markdown(
     """
@@ -815,6 +1125,8 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+_render_account_key_settings(account_id, account_label, is_logged_in)
+
 provider_options = list(PROVIDER_LABELS)
 selected_provider = st.radio(
     "Extraction provider",
@@ -827,17 +1139,23 @@ selected_provider = st.radio(
 selected_provider = normalize_provider(selected_provider)
 selected_provider_label = PROVIDER_LABELS[selected_provider]
 selected_provider_key = _provider_key_name(selected_provider)
-selected_provider_api_key = _provider_api_key(selected_provider)
+selected_provider_api_key = _provider_api_key(selected_provider, account_id)
+selected_provider_key_source, selected_provider_key_hint = _provider_key_source(selected_provider, account_id)
 _, selected_model = resolve_llm_settings(selected_provider)
 
 st.caption(
     f"Session provider: {selected_provider_label} | Model: `{selected_model}`"
 )
 
+if selected_provider_key_source == "account":
+    st.caption(f"Using saved account key `{selected_provider_key_hint}`.")
+elif selected_provider_key_source == "deployment":
+    st.caption(f"Using deployment key `{selected_provider_key_hint}`.")
+
 if not selected_provider_api_key:
     st.warning(
         f"{selected_provider_label} is selected, but `{selected_provider_key}` is not configured yet. "
-        "You can still upload a file, but extraction will stay disabled until that key is set."
+        "Save it in Account API keys above, or use a deployment secret."
     )
 
 uploaded_file = st.file_uploader(
@@ -930,6 +1248,7 @@ with right_col:
             try:
                 crew_builder = ProductionDocumentFieldExtractorCrew()
                 crew_builder.provider_override = selected_provider
+                crew_builder.api_key_override = selected_provider_api_key
                 with st.spinner("Analyzing document. This usually takes 30 to 90 seconds."):
                     crew_instance = crew_builder.crew()
                     actual_provider = getattr(crew_instance, "_resolved_provider", selected_provider)
@@ -976,6 +1295,21 @@ with right_col:
         data = _parse_crew_output(raw)
 
         if data:
+            validation_result = _validate_extraction_output(data, raw)
+            if not validation_result["ok"]:
+                rejected_state = {
+                    "status": "error",
+                    "title": validation_result["title"],
+                    "message": validation_result["message"],
+                    "provider_label": result_state.get("provider_label", selected_provider_label),
+                    "model": result_state.get("model", selected_model),
+                    "request_id": "",
+                    "show_switch_hint": False,
+                    "raw": validation_result["raw"],
+                }
+                _render_extraction_error(rejected_state)
+                st.stop()
+
             filled_fields = sum(1 for key in FIELD_LABELS if data.get(key))
             st.markdown(
                 f"""
